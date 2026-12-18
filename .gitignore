@@ -1,0 +1,18 @@
+# Sample data is not committed: download it from the assignment repo (see README).
+data/
+*.zip
+# Local state and generated files
+*.db
+*.db-journal
+.crashcat/
+bench-out/
+synth-out/
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
