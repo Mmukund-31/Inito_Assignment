@@ -8,10 +8,12 @@ FRAMEWORK_BOTTOM = f"{T}android.os.Looper.loop(Looper.java:289)\n{T}android.app.
 
 
 def load_weeks(tmp_file, *weeks):
-    """Each week is a list of (report_id, trace, crashed). Returns the session and issue per report."""
+    """Each week is a list of (report_id, trace, crashed); week n ships release 4.n.0 (a code change
+    arrives with a new release). Returns the session and issue per report."""
     s = Session()
     for n, week in enumerate(weeks):
-        text = "".join(report(rid=rid, trace=trace, crashed=crashed, user=f"u_{rid}") for rid, trace, crashed in week)
+        text = "".join(report(rid=rid, trace=trace, crashed=crashed, user=f"u_{rid}", release=f"4.{n}.0")
+                       for rid, trace, crashed in week)
         s.load(tmp_file(text, f"w{n}.txt"))
     issue_of = {ref.id: issue.id for issue in s.tracker.issues.values() for ref in issue.reports}
     return s, issue_of
@@ -97,3 +99,19 @@ def test_templates_close():
     assert not templates_close("<c> <n> for <c> <url api.x/<n>/me>", "<c> <n> for <c> <url api.x/<n>/entries>")
     assert not templates_close("Socket closed", "Connection reset by peer")
     assert not templates_close("a b c d", "a x y d")
+
+
+def test_blocking_compares_only_issues_some_rule_could_match():
+    """1,000 issues thrown from one shared class: a new signature is compared with the few issues that
+    share a rule key with it, not with the whole class (this was quadratic before; EXPERIMENTS Phase 11)."""
+    from crashcat.fingerprint import Features
+    from crashcat.matcher import Matcher
+
+    def f(i, msg="check failed"):
+        return Features(fatal=True, root_type=f"com.hot.Rule{i}Exception", template=msg, units=("Utils", f"Caller{i}"),
+                        frames=(("Utils", "verify"), (f"Caller{i}", "run")), has_app_frames=True, app_thrown=True)
+    m = Matcher()
+    for i in range(1000):
+        m.add(f"ISS-{i:04d}", f"sig{i}", f(i))
+    assert m.candidates(f(7, "rule broken")) == {"ISS-0007"}
+    assert m.candidates(f(5000)) == set()

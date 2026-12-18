@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import cmd
+import os
 import shlex
 import sqlite3
 import sys
@@ -77,6 +78,9 @@ class Shell(cmd.Cmd):
             except OSError as e:
                 self.say(f"Cannot read {path}: {e.strerror or e}")
                 continue
+            except sqlite3.Error as e:
+                self.say(f"Could not save the state after {path}: {e}. Nothing from this file was kept.")
+                break
             self.say(display.summary_text(summary, self.session, self.color))
             if not summary.skipped:
                 self.say()
@@ -162,19 +166,40 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _open_store(path: str, fresh: bool) -> Store | None:
+    """Open (or create) the state file. With --fresh an unreadable or incompatible file is replaced."""
+    try:
+        store = Store(path)
+    except (StoreError, sqlite3.Error) as e:
+        if not fresh:
+            print(f"Cannot use state file {path}: {e}\n"
+                  f"Start over with --fresh (replaces it) or choose another file with --db.", file=sys.stderr)
+            return None
+        try:
+            os.remove(path)
+            store = Store(path)
+        except (OSError, StoreError, sqlite3.Error) as e2:
+            print(f"Cannot replace state file {path}: {e2}", file=sys.stderr)
+            return None
+        print(f"Replaced unreadable state file {path}.", file=sys.stderr)
+        return store
+    except OSError as e:
+        print(f"Cannot use state file {path}: {e}", file=sys.stderr)
+        return None
+    if fresh:
+        store.clear()
+    return store
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")      # never die on a character the console can't show
     store = None
     if not args.no_db:
-        try:
-            store = Store(args.db)
-        except (StoreError, OSError, sqlite3.Error) as e:
-            print(f"Cannot use state file {args.db}: {e}", file=sys.stderr)
+        store = _open_store(args.db, args.fresh)
+        if store is None:
             return 2
-        if args.fresh:
-            store.clear()
     session = Session(store=store)
     shell = Shell(session, top=args.top, color=False if args.no_color else None)
     if session.files:

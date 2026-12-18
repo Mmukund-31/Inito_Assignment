@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from typing import IO, Iterable, Iterator
 
 from .model import ParsedBlock, Report
-from .trace import is_exception_header, parse_frame, parse_trace, trace_problem
+from .trace import parse_frame, parse_trace, split_header, trace_problem
 
 # Lenient header: any number (>=2) of '=', any case/spacing. The ID is whatever sits in between.
 HEADER = re.compile(r"^\s*={2,}\s*report\b(?P<id>.*?)={2,}\s*$", re.IGNORECASE)
@@ -31,6 +31,8 @@ _NO_USER = {"", "null", "none", "-", "n/a"}
 MAX_BLOCK_LINES = 5000      # a block longer than this is cut (protects memory on garbage input)
 MAX_LINE_CHARS = 10_000     # very long lines are truncated for the same reason
 REQUIRED_FIELDS = ("time", "release", "device", "crashed")
+KNOWN_FIELDS = frozenset(REQUIRED_FIELDS + ("user",))
+_EXCEPTION_NAME = re.compile(r"(Exception|Error|Throwable|Failure)$")
 
 
 def open_text(path: str) -> IO[str]:
@@ -78,19 +80,46 @@ def parse_time(value: str) -> datetime | None:
         if tz and tz.upper() != "Z":
             sign = -1 if tz[0] == "-" else 1
             digits = tz[1:].replace(":", "")
-            offset = sign * timedelta(hours=int(digits[:2]), minutes=int(digits[2:4] or 0))
-            if abs(offset) > timedelta(hours=14):
+            tz_hours, tz_minutes = int(digits[:2]), int(digits[2:4] or 0)
+            # Validate each part: `+12:99` or `+13:60` is not a time zone even though the total
+            # (13h39m, 14h) would be in range. Real offsets span -12:00..+14:00; we accept up to ±14:00.
+            if tz_minutes > 59 or tz_hours > 14 or (tz_hours == 14 and tz_minutes > 0):
                 return None
+            offset = sign * timedelta(hours=tz_hours, minutes=tz_minutes)
         return (dt - offset).replace(tzinfo=timezone.utc)
     except (ValueError, OverflowError):
         return None
 
 
+def _starts_trace(body: list[str], i: int) -> bool:
+    """Does line i (in the field section) begin the stack trace rather than being a `key: value` field?
+
+    `IllegalStateException: Invalid state` has the same shape as a field, so a line counts as an
+    exception header when its key is not a known field and any of these hold: the type is dotted
+    (`java.io.IOException`), it is named like an exception (`...Exception`, `...Error`, `...Throwable`,
+    `...Failure`), or the next non-blank line is an `at` frame. Unknown fields (`os: Android 14`)
+    therefore stay fields."""
+    line = body[i].strip()
+    if parse_frame(line):
+        return True
+    m = _FIELD.match(line)
+    if m and m.group("key").lower() in KNOWN_FIELDS:
+        return False
+    parts = split_header(line)
+    if parts is None:
+        return False
+    exc_type = parts[0]
+    if "." in exc_type or _EXCEPTION_NAME.search(exc_type):
+        return True
+    nxt = next((l.strip() for l in body[i + 1:] if l.strip()), "")
+    return parse_frame(nxt) is not None or nxt.startswith("Caused by:")
+
+
 def _split_fields(body: list[str]) -> tuple[dict[str, str], list[str]]:
     """Split a block body into header fields and trace lines.
 
-    Fields run from the top until the first blank line. A line that already looks like an
-    exception or a frame also ends the field section (tolerates a missing blank separator).
+    Fields run from the top until the first blank line, or until a line that starts the trace
+    (tolerates a missing blank separator; see `_starts_trace`).
     The first occurrence of a field wins; unknown fields are kept but ignored.
     """
     fields: dict[str, str] = {}
@@ -99,7 +128,7 @@ def _split_fields(body: list[str]) -> tuple[dict[str, str], list[str]]:
         i += 1
     while i < len(body) and body[i].strip():
         line = body[i].strip()
-        if parse_frame(line) or ("." in line.split(":", 1)[0] and is_exception_header(line)):
+        if _starts_trace(body, i):
             break
         m = _FIELD.match(line)
         if m:

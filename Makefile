@@ -2,7 +2,7 @@
 PY ?= python3
 DATA ?= data
 
-.PHONY: test eval synth run demo bench
+.PHONY: test eval synth adversarial run demo bench
 
 test:
 	$(PY) -m pytest -q
@@ -12,6 +12,9 @@ eval:
 
 synth:
 	$(PY) tools/synth_eval.py --apps 12 --first-seed 101
+
+adversarial:
+	$(PY) tools/adversarial.py
 
 run:
 	$(PY) run.py

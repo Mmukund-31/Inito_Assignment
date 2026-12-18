@@ -85,3 +85,80 @@ some garbage line from a logger
 """))
     assert t.root.type == "java.lang.NullPointerException" and t.root.message == ""
     assert len(t.root.frames) == 1
+
+
+# ---------------------------------------------------------------- Caused by / Suppressed / ... N more combinations
+def test_three_level_chain_rebuilds_full_stacks_from_more_lines():
+    from crashcat.trace import full_frames
+    t = parse_trace(lines("""
+java.lang.RuntimeException: Unable to start activity
+\tat android.app.ActivityThread.performLaunchActivity(ActivityThread.java:3449)
+\tat android.app.ActivityThread.handleLaunchActivity(ActivityThread.java:3601)
+\tat android.os.Looper.loop(Looper.java:223)
+Caused by: java.lang.IllegalStateException: Could not load profile
+\tat com.app.profile.ProfileLoader.load(ProfileLoader.kt:40)
+\tat com.app.profile.ProfileActivity.onCreate(ProfileActivity.kt:22)
+\t... 3 more
+Caused by: java.io.IOException: closed
+\tat okio.RealBufferedSource.read(RealBufferedSource.kt:70)
+\tat com.app.profile.ProfileLoader.readFile(ProfileLoader.kt:77)
+\t... 5 more
+"""))
+    stacks = full_frames(t.chain)
+    assert [len(s) for s in stacks] == [3, 5, 7]
+    assert [f.method for f in stacks[2]] == ["read", "readFile", "load", "onCreate",
+                                              "performLaunchActivity", "handleLaunchActivity", "loop"]
+    assert t.root.type == "java.io.IOException"
+
+
+def test_suppressed_inside_a_cause_and_cause_inside_suppressed():
+    t = parse_trace(lines("""
+java.lang.RuntimeException: wrapper
+\tat com.app.A.run(A.kt:1)
+Caused by: java.io.IOException: write failed
+\tat com.app.Store.flush(Store.kt:9)
+\tSuppressed: java.io.IOException: close failed
+\t\tat com.app.Store.close(Store.kt:12)
+\t\t... 2 more
+\tCaused by: java.lang.IllegalStateException: already closed
+\t\tat com.app.Stream.ensureOpen(Stream.kt:3)
+\t\t... 4 more
+\t... 1 more
+Caused by: android.system.ErrnoException: write failed: ENOSPC (No space left on device)
+\tat libcore.io.Linux.writeBytes(Native Method)
+\t... 3 more
+"""))
+    assert [l.type for l in t.chain] == ["java.lang.RuntimeException", "java.io.IOException",
+                                          "android.system.ErrnoException"]
+    assert [l.type for l in t.suppressed] == ["java.io.IOException", "java.lang.IllegalStateException"]
+    assert t.root.message.startswith("write failed: ENOSPC")
+
+
+def test_unqualified_types_in_cause_and_suppressed_and_logback_omitted_frames():
+    t = parse_trace(lines("""
+RuntimeException: outer
+\tat com.app.A.run(A.kt:1)
+\tSuppressed: IOException: close
+\t\tat com.app.A.close(A.kt:2)
+Caused by: SyncFailure: server said no
+\tat com.app.Sync.push(Sync.kt:5)
+\t... 12 common frames omitted
+"""))
+    assert [l.type for l in t.chain] == ["RuntimeException", "SyncFailure"]
+    assert t.suppressed[0].type == "IOException"
+    assert t.root.omitted == 12 and trace_problem(t) is None
+
+
+def test_suppressed_before_cause_at_top_level():
+    t = parse_trace(lines("""
+a.Top: t
+\tat a.B.c(B.kt:1)
+\tSuppressed: a.Sup: s
+\t\tat a.B.d(B.kt:2)
+\t\t... 1 more
+Caused by: a.Root: r
+\tat a.B.e(B.kt:3)
+\t... 1 more
+"""))
+    assert t.root.type == "a.Root" and [l.type for l in t.suppressed] == ["a.Sup"]
+    assert t.chain[1].omitted == 1

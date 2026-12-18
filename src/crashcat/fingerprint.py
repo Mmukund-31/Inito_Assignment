@@ -23,9 +23,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from .appframes import is_app_frame
+from .appframes import app_prefix_of, is_app_frame
 from .model import Report
-from .normalize import frame_key, message_template
+from .normalize import frame_key, message_template, outer_class
 from .trace import full_frames
 
 
@@ -54,6 +54,7 @@ class Features:
     has_app_frames: bool
     fallback: tuple[tuple[str, str], ...] = field(default=())
     app_thrown: bool = False                   # the root cause was thrown by app code itself
+    crosses_root: bool = False                 # top app unit and its caller come from different package roots
 
     def location(self, config: GroupingConfig = DEFAULT_CONFIG) -> str:
         """The "where" part of the signature: first K app units (one more after a delegating frame),
@@ -61,8 +62,8 @@ class Features:
         if not self.has_app_frames:
             return "~" + ">".join(f"{c}.{m}" for c, m in self.fallback)
         k = config.k_units
-        if config.extend_on_accessor and is_delegating(self.frames[0]):
-            k += 1
+        if config.extend_on_accessor and (is_delegating(self.frames[0]) or self.crosses_root):
+            k += 1                             # the caller says which use of the helper/module failed
         if config.collapse_classes:
             return ">".join(self.units[:k])
         return ">".join(f"{c}.{m}" for c, m in self.frames[:k])
@@ -97,6 +98,18 @@ def _dedupe_consecutive(items):
     return out
 
 
+def _crosses_root(app_frames: list, app_prefixes: tuple[str, ...]) -> bool:
+    """True when the top app class and the next app class below it come from different learned package
+    roots (`io.notekit.sync.Uploader` called by `com.acme.notes.SyncWorker`). That is a call across a
+    module or library boundary: like an accessor, the code behind it is shared, so the caller is part of
+    the identity. An unlisted library mistaken for app code is then still told apart by its app caller."""
+    top_class = outer_class(app_frames[0].class_name)
+    caller = next((f for f in app_frames if outer_class(f.class_name) != top_class), None)
+    if caller is None:
+        return False
+    return app_prefix_of(app_frames[0], app_prefixes) != app_prefix_of(caller, app_prefixes)
+
+
 def extract_features(report: Report, app_prefixes: tuple[str, ...],
                      config: GroupingConfig = DEFAULT_CONFIG) -> Features:
     chain = report.trace.chain
@@ -105,10 +118,12 @@ def extract_features(report: Report, app_prefixes: tuple[str, ...],
 
     # App frames: start at the root cause and walk outwards until some link has app frames.
     app_keys: list[tuple[str, str]] = []
+    crosses_root = False
     for stack in reversed(stacks):
-        app = [frame_key(f) for f in stack if is_app_frame(f, app_prefixes)]
+        app = [f for f in stack if is_app_frame(f, app_prefixes)]
         if app:
-            app_keys = _dedupe_consecutive(app)[:config.max_frames]
+            app_keys = _dedupe_consecutive(frame_key(f) for f in app)[:config.max_frames]
+            crosses_root = _crosses_root(app, app_prefixes)
             break
 
     units = tuple(_dedupe_consecutive(c for c, _ in app_keys))
@@ -122,4 +137,5 @@ def extract_features(report: Report, app_prefixes: tuple[str, ...],
         has_app_frames=bool(app_keys),
         fallback=fallback,
         app_thrown=bool(stacks[-1]) and is_app_frame(stacks[-1][0], app_prefixes),
+        crosses_root=crosses_root,
     )

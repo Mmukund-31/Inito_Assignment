@@ -70,15 +70,70 @@ def run(path: str, memory: bool, profile: bool) -> dict:
     return result
 
 
+def bench_many_issues(sizes: list[int], out: str) -> None:
+    """Many distinct issues: a synthetic app with N issue specs, two weekly files (the second one is
+    matched against the first, including fuzzy matching of changed code)."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from synth import Generator
+    print(f"{'specs':>6} {'issues':>6} {'reports':>8} {'week1 s':>8} {'week2 s':>8} {'reports/s':>10}")
+    for n in sizes:
+        folder = os.path.join(out, f"issues-{n}")
+        Generator(5, weeks=2, n_issues=n).generate(folder, reports_per_week=max(3000, n * 10))
+        s = Session()
+        times = []
+        for w in (1, 2):
+            t0 = time.perf_counter()
+            s.load(os.path.join(folder, f"week{w}.txt"))
+            times.append(time.perf_counter() - t0)
+        reports = sum(i.report_count for i in s.tracker.issues.values())
+        print(f"{n:>6} {len(s.tracker.issues):>6} {reports:>8} {times[0]:>8.1f} {times[1]:>8.1f} "
+              f"{reports / sum(times):>10.0f}", flush=True)
+
+
+def bench_hot_class(sizes: list[int], out: str) -> None:
+    """Worst case for the blocking index: N issues thrown from one shared class (a big `Utils`), then a
+    week where all N come back with a new message, so every new group is compared with all N candidates."""
+    print(f"{'issues':>6} {'week1 s':>8} {'week2 s':>8} {'week2 issues':>12}")
+    for n in sizes:
+        paths = []
+        for w in (1, 2):
+            path = os.path.join(out, f"hot-{n}-w{w}.txt")
+            with open(path, "w", encoding="utf-8") as f:
+                for i in range(n):
+                    msg = "check failed" if w == 1 else "rule broken"     # week 2: no rule can match
+                    f.write(f"=== report h{w}_{i} ===\ntime: 2026-12-0{w}T10:00:00Z\nrelease: 1.{w}\n"
+                            f"user: u{i}\ndevice: d\ncrashed: yes\n\n"
+                            f"com.hot.app.Rule{i}Exception: {msg}\n"
+                            f"\tat com.hot.app.Utils.verify(Utils.kt:{i})\n"
+                            f"\tat com.hot.app.Caller{i}.run(Caller{i}.kt:1)\n\tat android.os.Looper.loop(Looper.java:1)\n\n")
+            paths.append(path)
+        s = Session()
+        times = []
+        for p in paths:
+            t0 = time.perf_counter()
+            s.load(p)
+            times.append(time.perf_counter() - t0)
+            os.remove(p)
+        print(f"{n:>6} {times[0]:>8.2f} {times[1]:>8.2f} {len(s.tracker.issues):>12}", flush=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--source", default="data/reports-week1.txt")
     ap.add_argument("--scales", type=int, nargs="+", default=[1, 10])
+    ap.add_argument("--issues", type=int, nargs="+", help="benchmark N distinct issues instead (synthetic app)")
+    ap.add_argument("--hot-class", type=int, nargs="+", help="worst case: N issues in one class")
     ap.add_argument("--out", default="bench-out")
     ap.add_argument("--memory", action="store_true", help="measure peak Python memory (tracemalloc; ~2x slower)")
     ap.add_argument("--profile", action="store_true")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
+    if args.issues:
+        bench_many_issues(args.issues, args.out)
+        return
+    if args.hot_class:
+        bench_hot_class(args.hot_class, args.out)
+        return
     print(f"{'scale':>5} {'MB in':>8} {'reports':>9} {'issues':>6} {'seconds':>8} {'reports/s':>10}"
           + (f" {'peak MB':>8} {'kept MB':>8} {'B/report kept':>13}" if args.memory else ""))
     for scale in args.scales:

@@ -47,7 +47,7 @@ def features_from_json(text: str) -> Features:
     return Features(fatal=d["fatal"], root_type=d["root_type"], template=d["template"],
                     units=tuple(d["units"]), frames=tuple(tuple(x) for x in d["frames"]),
                     has_app_frames=d["has_app_frames"], fallback=tuple(tuple(x) for x in d["fallback"]),
-                    app_thrown=d["app_thrown"])
+                    app_thrown=d["app_thrown"], crosses_root=d.get("crosses_root", False))
 
 
 class StoreError(Exception):
@@ -58,14 +58,18 @@ class Store:
     def __init__(self, path: str) -> None:
         self.path = path
         self.db = sqlite3.connect(path)
-        self.db.executescript(SCHEMA)
-        version = self._meta("schema_version")
-        if version is None:
-            self._set_meta("schema_version", SCHEMA_VERSION)
-            self.db.commit()
-        elif version != SCHEMA_VERSION:
-            raise StoreError(f"{path} was written by an incompatible version (schema {version}); "
-                             f"start fresh with --fresh or use another --db file")
+        try:
+            self.db.executescript(SCHEMA)          # fails with DatabaseError on a corrupted file
+            version = self._meta("schema_version")
+            if version is None:
+                self._set_meta("schema_version", SCHEMA_VERSION)
+                self.db.commit()
+            elif version != SCHEMA_VERSION:
+                raise StoreError(f"{path} was written by an incompatible version (schema {version}); "
+                                 f"start fresh with --fresh or use another --db file")
+        except BaseException:
+            self.db.close()                        # release the file (Windows locks open files)
+            raise
 
     def close(self) -> None:
         self.db.close()

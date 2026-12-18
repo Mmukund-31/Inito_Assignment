@@ -32,20 +32,23 @@ LIBRARY_PREFIXES = (
     "org.koin.", "io.realm.", "net.sqlcipher.", "org.greenrobot.", "com.airbnb.", "io.flutter.",
     "com.jakewharton.", "org.apache.", "org.slf4j.", "ch.qos.",
 )
-RELATIVE_COVERAGE = 0.25
+RELATIVE_COVERAGE = 0.05
 PREFIX_SEGMENTS = 2
 
 
 @lru_cache(maxsize=1 << 16)
 def package_prefix(symbol: str) -> str | None:
     """First PREFIX_SEGMENTS package segments of a frame symbol (`com.app.ui.Foo.bar` -> `com.app`).
-    Package segments are the lowercase-initial ones before the class name."""
+    Package segments are the lowercase-initial ones before the class name. Unconventional capitalised
+    packages (`com.Acme.App.Foo.bar`) still give two segments when a class and method follow them."""
     parts = symbol.split(".")
     package = []
     for p in parts[:-1]:          # the last part is the method
         if not p or not p[0].islower():
             break
         package.append(p)
+    if len(package) < PREFIX_SEGMENTS and len(parts) >= PREFIX_SEGMENTS + 2 and all(parts[:PREFIX_SEGMENTS]):
+        package = parts[:PREFIX_SEGMENTS]
     if not package:
         return None
     return ".".join(package[:PREFIX_SEGMENTS]) + "."
@@ -70,5 +73,22 @@ def infer_app_prefixes(reports: Iterable[Report]) -> tuple[str, ...]:
     return ()
 
 
+def app_prefix_of(frame: Frame, app_prefixes: tuple[str, ...]) -> str | None:
+    """Which learned app prefix the frame belongs to (None if it is not app code)."""
+    return next((p for p in app_prefixes if frame.symbol.startswith(p)), None)
+
+
 def is_app_frame(frame: Frame, app_prefixes: tuple[str, ...]) -> bool:
-    return bool(app_prefixes) and frame.symbol.startswith(app_prefixes)
+    return _is_app_symbol(frame.symbol, app_prefixes)
+
+
+@lru_cache(maxsize=1 << 16)
+def _is_app_symbol(symbol: str, app_prefixes: tuple[str, ...]) -> bool:
+    """A learned prefix can be broad (`com.` when packages are capitalised), so platform frames are never
+    app code, and library frames are app code only if the app itself was learned under that library's
+    namespace (e.g. an app published as `com.google.*`)."""
+    if not app_prefixes or not symbol.startswith(app_prefixes) or symbol.startswith(PLATFORM_PREFIXES):
+        return False
+    if symbol.startswith(LIBRARY_PREFIXES):
+        return any(symbol.startswith(p) and p.startswith(LIBRARY_PREFIXES) for p in app_prefixes)
+    return True

@@ -19,8 +19,8 @@ run the tests.
 | Linux | usually preinstalled; otherwise `sudo apt install python3` | `python3` |
 
 ```sh
-git clone <this repository URL> crashcat
-cd crashcat
+git clone https://github.com/Mmukund-31/Inito_Assignment.git
+cd Inito_Assignment
 python --version            # must print 3.10 or newer
 ```
 
@@ -96,31 +96,37 @@ vary between reports of the same issue.
 
 ```sh
 python -m pip install pytest      # inside a virtual environment if your OS requires it
-python -m pytest -q               # 147 tests, ~10 s
+python -m pytest -q               # 233 tests, ~15 s
 ```
 
 Tests that need the sample data are skipped if `data/` is empty. They cover:
-- the parser, including every malformed input found in the data, plus a fuzz test;
+- the parser: every malformed input found in the data, unqualified exception names, time-zone offsets, `Caused by` / `Suppressed` / `... N more` combinations, and a fuzz test;
 - grouping accuracy on the labelled sample and on synthetic apps;
-- the assignment's A/B status table;
-- statuses on the real weeks;
-- ranking;
-- the CLI;
-- restart equivalence of the SQLite state.
+- 20 adversarial grouping scenarios, scored as false merges and false splits;
+- app package detection for multi-module apps, separate package roots, unusual naming and dominating libraries;
+- the assignment's A/B status table, and statuses on the real weeks;
+- ranking, including ties, users without IDs, and crash vs caught ordering;
+- the CLI, including paths with spaces, invalid commands and missing files;
+- persistence: restart equivalence, interrupted imports, failed saves and corrupted state files.
 
 Some figures are measured rather than tested. For those, the tools below reproduce them (on macOS and
-Linux, or with GNU make, `make test` / `make eval` / `make synth` / `make bench` do the same):
+Linux, or with GNU make, `make test` / `make eval` / `make synth` / `make adversarial` / `make bench` do the same):
 
 ```sh
 python tools/evaluate.py data/labelled-sample.txt        # baselines vs crashcat, tune/validate halves
 python tools/synth_eval.py --apps 12 --first-seed 101    # held-out synthetic apps
+python tools/adversarial.py                              # adversarial scenarios: false merges / false splits
 python tools/bench.py --scales 1 10 50 --memory          # scale benchmark (add --profile for hotspots)
+python tools/bench.py --issues 300 3000 10000            # many distinct issues
+python tools/bench.py --hot-class 1000 4000              # worst case: thousands of issues in one class
 ```
 
 ## 4. Operating system used
 
 Developed and tested on **Windows 11 Home** (build 26300) with **Python 3.14.4**. The full test suite
-also passes on **Python 3.10.22**, the minimum supported version. Line endings are normalised by
+also passes on **Python 3.10.22**, the minimum supported version. GitHub Actions
+(`.github/workflows/tests.yml`) runs the suite on Ubuntu, Windows and macOS with Python 3.10, 3.12
+and 3.14. Line endings are normalised by
 `.gitattributes`, and input files may use LF or CRLF, with or without a BOM.
 
 ## 5. How AI tools were used
@@ -150,11 +156,11 @@ This project was built with **Claude Code (Claude Opus 5.5)** as a pair programm
    - a stack trace with an exception line and at least one `at` frame.
 
    Anything else is invalid, and the summary gives the reason.
-2. **Times.** Times without a zone are taken as UTC, and offsets are converted to UTC. Times are shown in UTC (`Z`). Phrases like `yesterday`, impossible dates, and offsets beyond ±14 h are invalid.
+2. **Times.** Times without a zone are taken as UTC, and offsets are converted to UTC. Times are shown in UTC (`Z`). Phrases like `yesterday`, impossible dates, and malformed or out-of-range offsets (`+12:99`, `+13:60`, beyond ±14:00) are invalid.
 3. **Only valid reports claim an ID.** A later valid report whose ID is already claimed, in this file or an earlier one, is a duplicate. The real files contain truncated copies that come *before* the complete copy with the same ID; the complete copy is kept.
 4. **Truncated traces.** A report whose trace is cut off inside a frame line is invalid (it ends without a location).
 5. **Missing users.** A missing, empty, `null`, `none`, `-` or `n/a` user still gives a valid report. It counts toward reports but not toward distinct users.
-6. **Fields.** Field order does not matter, unknown fields are ignored, and if a field repeats, the first value wins.
+6. **Fields.** Field order does not matter, unknown fields are ignored, and if a field repeats, the first value wins. The blank line between fields and trace may be missing; the trace then starts at the first `at` frame or exception line, whether or not the exception has a package (`IOException: disk full`).
 
 **Files**
 

@@ -20,6 +20,12 @@ R4 "delegation changed": same throw-site class and caller, but a rename crossed 
 
 A candidate is accepted only if its score beats the runner-up by MARGIN; otherwise the group becomes a
 new issue (ambiguous evidence is not enough to merge).
+
+R1 is also refused when the new signature and the candidate issue already have reports from a common
+release: one build cannot contain both the old and the new name of a renamed class, so two similar
+class names that coexist in a release are different code (`ProfileLoader` vs `ProfileSaver`). R4 is
+exempt: its throw-site class is the same, and one renamed method can coexist with the class's other
+throw sites in one build.
 """
 from __future__ import annotations
 
@@ -27,6 +33,7 @@ import math
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from typing import Callable, Collection
 
 from .fingerprint import DEFAULT_CONFIG, Features, GroupingConfig, is_delegating
 from .normalize import name_tokens
@@ -35,6 +42,7 @@ RENAME_MIN_SIMILARITY = 0.2   # throw-site class/method names must share at leas
 CONTEXT_UNITS = 3             # callers compared below the throw site
 MARGIN = 0.1                  # best candidate must beat the runner-up by this much
 MIN_PATH_FRAMES = 2           # R2 needs at least this many identical app frames
+RENAME_RULES = ("R1 renamed throw site",)   # rules that link two *different* throw-site classes
 
 
 def units_with_methods(f: Features) -> list[tuple[str, frozenset[str]]]:
@@ -100,11 +108,13 @@ class Candidate:
 class Matcher:
     """Holds every known (signature -> issue) pair plus an inverted index for fuzzy candidates."""
 
-    def __init__(self, config: GroupingConfig = DEFAULT_CONFIG) -> None:
+    def __init__(self, config: GroupingConfig = DEFAULT_CONFIG,
+                 releases_of: Callable[[str], Collection[str]] | None = None) -> None:
         self.config = config
+        self.releases_of = releases_of        # issue id -> releases it has reports from (rename check)
         self.alias: dict[str, str] = {}                              # exact signature -> issue id
         self.exemplars: dict[str, list[Features]] = defaultdict(list)  # issue id -> features seen
-        self.by_unit: dict[str, set[str]] = defaultdict(set)         # app class -> issue ids (blocking)
+        self.index: dict[tuple, set[str]] = defaultdict(set)         # rule key -> issue ids (blocking)
         self.names = NameSimilarity()
 
     # ---- bookkeeping
@@ -112,7 +122,7 @@ class Matcher:
         self.alias[signature] = issue_id
         self.exemplars[issue_id].append(features)
         for key in self._block_keys(features):
-            self.by_unit[key].add(issue_id)
+            self.index[key].add(issue_id)
         for cls, method in features.frames:
             self.names.observe(cls)
             self.names.observe(method)
@@ -121,18 +131,25 @@ class Matcher:
         return self.alias.get(signature)
 
     # ---- fuzzy
-    @staticmethod
-    def _block_keys(f: Features) -> list[str]:
-        """App classes near the top of the stack; the top platform frame when there is no app frame."""
+    def _block_keys(self, f: Features) -> list[tuple]:
+        """One key per rule, built from what that rule requires to be *equal*, so two signatures that
+        share no key cannot match under any rule and are never compared:
+          R1, R4: root type + template;  R2: the whole app call path;
+          R3: root type + location + number of template words (templates_close needs equal length).
+        All rules also need the same fatal flag and the same has-app-frames state."""
+        base = (f.fatal, f.has_app_frames)
+        keys: list[tuple] = [("R3", *base, f.root_type, f.location(self.config), len(f.template.split()))]
         if f.has_app_frames:
-            return list(f.units[:CONTEXT_UNITS + 1])
-        return ["~" + ".".join(f.fallback[0])] if f.fallback else []
+            keys.append(("R1/R4", *base, f.root_type, f.template))
+            if f.app_thrown and len(f.frames) >= MIN_PATH_FRAMES:
+                keys.append(("R2", *base, f.frames))
+        return keys
 
     def candidates(self, f: Features) -> set[str]:
         """Blocking: only issues sharing a block key with f are compared (no linear scan)."""
         ids: set[str] = set()
         for key in self._block_keys(f):
-            ids |= self.by_unit.get(key, set())
+            ids |= self.index.get(key, set())
         return ids
 
     def _r1_renamed(self, a: Features, b: Features) -> float | None:
@@ -205,11 +222,14 @@ class Matcher:
             return s, "R4 delegation changed"
         return None
 
-    def fuzzy(self, f: Features) -> Candidate | None:
-        """Best existing issue for f, or None when nothing qualifies or the choice is ambiguous."""
+    def fuzzy(self, f: Features, releases: Collection[str] = ()) -> Candidate | None:
+        """Best existing issue for f, or None when nothing qualifies or the choice is ambiguous.
+        `releases`: the releases the new group's reports come from (see the rename rule above)."""
         scored: list[Candidate] = []
         for issue_id in self.candidates(f):
-            best = max((s for e in self.exemplars[issue_id] if (s := self.score(f, e))), default=None)
+            coexists = bool(self.releases_of and set(releases) & set(self.releases_of(issue_id)))
+            best = max((s for e in self.exemplars[issue_id] if (s := self.score(f, e))
+                        and not (coexists and s[1] in RENAME_RULES)), default=None)
             if best:
                 scored.append(Candidate(issue_id, best[0], best[1]))
         if not scored:

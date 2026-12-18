@@ -150,3 +150,45 @@ def test_issues_status_filter_keeps_overall_rank(tmp_file):
     back = out.split("with status `back`")[1].split("Details")[0]
     assert "(none)" in back
     assert "Usage: issues" in out
+
+
+# ---------------------------------------------------------------- paths and bad input
+def test_paths_with_spaces_and_unicode(tmp_path, capsys):
+    folder = tmp_path / "crash reports" / "wëek ☃"
+    folder.mkdir(parents=True)
+    f = folder / "week 1.txt"
+    f.write_text(report("r_1", trace=NAN), encoding="utf-8")
+    out = run_shell(f'load "{f}"')                              # quoted in the shell
+    assert "reports added to issues: 1" in out
+    out = run_shell(f"load '{f}'")                              # single quotes too
+    assert "reports added to issues: 1" in out
+    assert main(["--no-db", "--no-color", "load", str(f)]) == 0  # a single argv element with spaces
+    assert "reports added to issues: 1" in capsys.readouterr().out
+    assert main(["--no-db", "--no-color", "-c", f'load "{f}"; files']) == 0
+    assert "week 1.txt" in capsys.readouterr().out
+
+
+def test_invalid_commands_and_arguments_give_usage_not_errors(tmp_file):
+    w1, _ = two_weeks(tmp_file)
+    out = run_shell("load", "show", "reports", "issues --top", "issues --top x", "issues --status maybe",
+                    "show ISS-0001", f"load {w1}", "show nonsense", "reports ISS-0099", "!!!", "")
+    assert out.count("Usage: load") == 1
+    assert out.count("Which issue?") == 2
+    assert out.count("Usage: issues") == 3
+    assert "No issue ISS-0001" in out and "No issue nonsense" in out and "No issue ISS-0099" in out
+    assert "Unknown command: !!!" in out
+
+
+def test_missing_file_among_others_does_not_stop_the_rest(tmp_file):
+    w1, w2 = two_weeks(tmp_file)
+    out = run_shell(f"load {w1} missing-week.txt {w2}")
+    assert "Cannot read missing-week.txt" in out
+    assert "file #1" in out and "file #2" in out                # the missing file is not counted as a week
+
+
+def test_directory_and_binary_file_are_handled(tmp_path, tmp_file):
+    out = run_shell(f'load "{tmp_path}"')
+    assert "Cannot read" in out
+    binary = tmp_file(b"\x00\xff\xfe\x00" * 5000, "blob.bin")
+    out = run_shell(f"load {binary}")
+    assert "reports added to issues: 0" in out

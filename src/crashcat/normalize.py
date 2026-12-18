@@ -65,6 +65,10 @@ _QUOTED = re.compile(r"'[^'\n]{0,200}'|\"[^\"\n]{0,200}\"|`[^`\n]{0,200}`")
 _HEX = re.compile(r"\b0x[0-9a-f]+\b|\b(?=[0-9a-f]*\d)[0-9a-f]{6,}\b", re.IGNORECASE)
 # Java identity hashes after `@` or `{` (`Adapter@9125472`, `ViewHolder{accdcfc`) may contain no digit.
 _IDENTITY_HASH = re.compile(r"(?<=[@{])[0-9a-f]{1,16}\b")
+# Short ids that mix letters and digits (`9d1c`, `x7k2`, `a1b2c3`): the number rule alone would leave
+# `<n>d<n>c`, so two reports of one issue would differ. Any word with both a letter and a digit is a value.
+# A decimal with a unit (`30.5s`, `1.5MB`) is one value too.
+_MIXED = re.compile(r"\b(?=[A-Za-z]*\d)(?=[\d.,]*[A-Za-z])(?:\d+[.,])?[A-Za-z0-9]{2,}\b")
 _NUMBER = re.compile(r"[-+]?\d+(?:[.,]\d+)?")
 _SLUG = re.compile(r"\b(?=\w*[a-z])[A-Za-z]+(?:[-_][A-Za-z0-9]+)+\b")   # quiet-letters, pt_BR, tag-work
 _CONSTANT = re.compile(r"\b[A-Z][A-Z0-9]{2,}\b")                        # VIDEO, CHECKLIST, HTTP
@@ -110,7 +114,7 @@ def message_template(message: str) -> str:
 
     for pattern, replacement in ((_URL, _url_template), (_EMAIL, "<email>"), (_PATH, _path_template),
                                  (_UUID, "<uuid>"), (_QUOTED, "<q>"), (_IDENTITY_HASH, "<n>"),
-                                 (_HEX, "<n>"), (_NUMBER, "<n>"),
+                                 (_HEX, "<n>"), (_MIXED, "<n>"), (_NUMBER, "<n>"),
                                  (_SLUG, "<id>"), (_CONSTANT, "<c>")):
         text = pattern.sub(protect(replacement), text)
     text = _TOKEN.sub(lambda m: saved[ord(m.group(0)) - _TOKEN_BASE], text)

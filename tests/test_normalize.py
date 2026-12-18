@@ -77,3 +77,47 @@ def test_inference_falls_back_to_library_prefix_when_nothing_else():
     trace = "java.lang.IllegalStateException: x\n\tat com.google.myapp.Foo.run(Foo.kt:2)\n"
     reports = [pb.report for pb in parse_text(report(trace=trace))]
     assert infer_app_prefixes(reports) == ("com.google.",)
+
+
+# ---------------------------------------------------------------- normalisation that could cause accidental merges
+@pytest.mark.parametrize("a,b", [
+    # URLs: the endpoint (host and path) is identity
+    ("HTTP 500 for GET https://api.x.app/v2/me", "HTTP 500 for GET https://cdn.x.app/v2/me"),
+    ("HTTP 500 for GET https://api.x.app/v2/me", "HTTP 500 for GET https://api.x.app/v2/settings"),
+    # file paths: the directory says what was being read
+    ("/data/user/0/com.x/files/attachments/a.jpg: open failed: ENOENT",
+     "/data/user/0/com.x/cache/thumbnails/a.jpg: open failed: ENOENT"),
+    # structural words that look like constants but carry meaning
+    ("Expected BEGIN_OBJECT but was STRING at path $.mood", "Expected BEGIN_ARRAY but was STRING at path $.mood"),
+    # plain words are never placeholders
+    ("Unable to resolve host", "Connection refused"),
+    ("lateinit property binding has not been initialized", "lateinit property adapter has not been initialized"),
+])
+def test_meaningful_differences_survive_normalisation(a, b):
+    assert message_template(a) != message_template(b)
+
+
+@pytest.mark.parametrize("a,b", [
+    # Deliberately the same: these vary inside a single labelled issue (labelled-sample.txt)
+    ("HTTP 500 for GET https://api.x.app/v2/entries", "HTTP 503 for GET https://api.x.app/v2/entries"),
+    ("Unknown entry type: VIDEO", "Unknown entry type: CHECKLIST"),
+    # values: quoted strings, short mixed ids, numbers with units
+    ("Key 'a1' missing in 'settings'", "Key 'theme' missing in 'profile'"),
+    ("Draft 9d1c already committed", "Draft 77af already committed"),
+    ("stack size 8192KB", "stack size 1040KB"),
+    ("timeout after 30.5s", "timeout after 2s"),
+])
+def test_variable_values_share_a_template(a, b):
+    assert message_template(a) == message_template(b)
+
+
+def test_shared_template_is_still_split_by_location(tmp_file):
+    """Normalisation may give two different bugs the same template; the throw site keeps them apart."""
+    from crashcat.session import Session
+
+    def t(cls):
+        return (f"java.lang.IllegalArgumentException: Unknown value: RED\n"
+                f"\tat com.acme.app.{cls}.parse({cls}.kt:3)\n\tat com.acme.app.Main.run(Main.kt:9)\n")
+    s = Session()
+    s.load(tmp_file(report("r1", trace=t("ColorParser")) + report("r2", trace=t("SizeParser").replace("RED", "XL"))))
+    assert len(s.tracker.issues) == 2

@@ -127,9 +127,14 @@ class Session:
         if not force and any(s == sha for _, s in self.files):
             return FileSummary(name, skipped="identical content was already loaded (use --force to load it again)")
 
+        # Nothing in the session changes until the whole file has been read: IDs claimed by this file
+        # are collected apart and committed at the end, so a failed or interrupted load (bad disk,
+        # Ctrl-C) leaves the state exactly as it was and the file can simply be loaded again.
         summary = FileSummary(name)
         grouper = Grouper(self.tracker.file_count, self.app_prefixes, self.config)
-        for status, pb in classify(parse_file(path), self.seen_ids.__contains__, self.seen_ids.add):
+        claimed: set[str] = set()
+        is_seen = lambda rid: rid in self.seen_ids or rid in claimed      # noqa: E731
+        for status, pb in classify(parse_file(path), is_seen, claimed.add):
             if status == VALID:
                 summary.added += 1
                 grouper.add(pb.report)
@@ -139,16 +144,27 @@ class Session:
                 summary.invalid += 1
                 summary.invalid_reasons[pb.invalid_reason] += 1
         groups = grouper.finish()
+
+        # Commit: from here on only in-memory updates, then one database transaction.
         if self.app_prefixes is None:
             self.app_prefixes = grouper.learned        # learned once, then fixed for stable signatures
+        self.seen_ids |= claimed
         assignments = self.tracker.ingest(groups)
-
         summary.index = self.tracker.current
         self.files.append((name, sha))
         self._summarise(summary, assignments)
         if self.store is not None:
-            self._persist(name, sha, assignments)
+            try:
+                self._persist(name, sha, assignments)
+            except BaseException:
+                self._reload()                         # the transaction rolled back: match memory to it
+                raise
         return summary
+
+    def _reload(self) -> None:
+        """Rebuild memory from the store (used when saving a file failed)."""
+        self._clear_memory()
+        self.files, self.seen_ids, self.app_prefixes = self.store.restore(self.tracker)
 
     def _persist(self, name: str, sha: str, assignments: list[Assignment]) -> None:
         new_issues = [self.tracker.issues[a.issue_id] for a in assignments if a.how == "new"]

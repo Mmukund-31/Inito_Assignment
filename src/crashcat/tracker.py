@@ -121,7 +121,7 @@ class Assignment:
 class IssueTracker:
     def __init__(self, config: GroupingConfig = DEFAULT_CONFIG) -> None:
         self.issues: dict[str, Issue] = {}
-        self.matcher = Matcher(config)
+        self.matcher = Matcher(config, releases_of=lambda issue_id: self.issues[issue_id].releases)
         self.file_count = 0                       # number of files processed so far
 
     @property
@@ -147,7 +147,7 @@ class IssueTracker:
             issue_id = self.matcher.exact(g.signature)
             how = "exact"
             if issue_id is None:
-                candidate = self.matcher.fuzzy(g.features)
+                candidate = self.matcher.fuzzy(g.features, {r.release for r in g.reports})
                 if candidate:
                     issue_id, how = candidate.issue_id, candidate.rule
                 else:

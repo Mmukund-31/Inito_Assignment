@@ -1,11 +1,10 @@
 # Design
 
-Evidence comes from three places:
-- `data/labelled-sample.txt` (500 reports, 37 issues), split into issue-stratified *tune* and *validate* halves. Rules were chosen on *tune* only.
-- Hand inspection of every new issue and every fuzzy decision on weeks 1–4.
-- Synthetic apps from `tools/synth.py`, which share nothing with the sample app and have known ground truth. Seeds 1–8 were used while developing and **seeds 101–112 were held out**.
-
-The full log, including rejected ideas, is in `EXPERIMENTS.md`.
+Evidence (full log in `EXPERIMENTS.md`):
+- the labelled sample, split into *tune* and *validate* halves, with rules chosen on *tune*;
+- hand inspection of weeks 1–4;
+- synthetic apps from other domains (`tools/synth.py`), with seeds **101–112 held out**;
+- 20 adversarial scenarios (`tools/adversarial.py`).
 
 ## 1. Same issue
 
@@ -13,84 +12,90 @@ The full log, including rejected ideas, is in `EXPERIMENTS.md`.
 
 `crashed | root exception type | message template | location`
 
-- **Root**: the innermost `Caused by:`. `Suppressed:` blocks are never the cause, and `... N more` frames are restored from the enclosing exception.
-- **Location**: the first *app* class on the stack, walking outward from the throw. Consecutive frames in the same class count as one unit, and line numbers, lambda/`$1` suffixes and packages are dropped. If that class only delegates (`get*/set*/is*/require*/check*`, `Base*`/`Abstract*`), the caller's class is added, because the bug is the caller's.
-- **App frames** are recognised by package prefixes learned from the data, with **no app names hardcoded**. A prefix is kept if it is not a platform or known library package and appears in at least 25% as many reports as the most common one. This yields `com.driftwood.` here, and whatever each hidden app uses.
-- **Template**: variable values in the message are replaced with placeholders: numbers, hex, identity hashes, UUIDs, quoted values, emails, file names, and URL query values. URL hosts and paths are kept, because `/me` and `/entries` are different failures.
-- **No app frame**: the location becomes the top 3 platform frames.
+- **Root**: the innermost `Caused by`. `Suppressed` is never the cause, and `... N more` frames are restored.
+- **Location**: the first *app* class walking out from the throw. Consecutive same-class frames count as one unit, and line numbers, `$1`/lambda suffixes and packages are dropped. The caller's class is added in two cases, because then the caller identifies the bug:
+  - the class only delegates (`get*/is*/require*/check*`, `Base*`);
+  - the call crosses into another package root (a module or library).
+- **App code**: package prefixes learned from the data, with **no app names hardcoded**. Platform and known-library packages are excluded; any other prefix reaching 5% of the top prefix's coverage counts.
+- **Template**: variable values become placeholders: numbers, IDs, hashes, UUIDs, quoted text, file names, URL query values. Hosts and paths are kept, because `/me` and `/entries` are different failures.
+- **No app frame**: the location is the top 3 platform frames.
 
-A file's reports are grouped by signature first, so the order of reports inside a file cannot change the result.
+**Why not stack-trace hashing?** Exact hashing has high precision but poor recall, because the same bug produces many different stacks:
+- line numbers change with every build;
+- the same throw site is reached through different callers and entry points;
+- a release renumbers lambdas, extracts a method, moves a package or wraps the exception in another.
 
-| Measured on the labelled sample (all 500) | groups | pair P | pair R | pair F1 | B³ F1 |
-|---|---|---|---|---|---|
-| hash of whole trace | 345 | 1.000 | 0.164 | 0.282 | 0.317 |
-| top frame (no line no.) | 36 | 0.934 | 0.872 | 0.902 | 0.921 |
-| type + message with digits removed | 111 | 0.953 | 0.907 | 0.930 | 0.888 |
-| **crashcat** (validate half / all) | 36 / 37 | 1.000 | 1.000 | **1.000** | 1.000 |
-| **crashcat, 12 held-out synthetic apps** (4 weeks each) | – | – | – | **0.998** | 0.996 |
+Removing line numbers is not enough. On the labelled sample, a line-free stack hash still splits **15 of 37 issues**, and 47 of 48 of those splits are callers or entry points below the bug. Every release change listed above alters the hash, so the issue would get a new ID. The staged approach instead:
+1. finds the root cause;
+2. normalises away build noise;
+3. keys on what identifies the bug: its throw site and what failed;
+4. handles deliberate code changes with explicit rules (§3).
+
+| Labelled sample (500 reports, 37 issues) | groups | pair P | pair R | pair F1 |
+|---|---|---|---|---|
+| hash of whole trace text | 345 | 1.000 | 0.164 | 0.282 |
+| stack hash without line numbers | 85 | 1.000 | 0.692 | 0.818 |
+| top frame | 36 | 0.934 | 0.872 | 0.902 |
+| **crashcat** (validate half / all) | 36 / 37 | 1.000 | 1.000 | **1.000** |
+| **crashcat**, 12 held-out synthetic apps | – | – | – | **0.998** |
+
+**Adversarial check:** 18 of 20 scenarios are correct. The scenarios cover similar class names, competing candidates, library vs app exceptions and other package roots. The two failures are the limitations below. They also found four bugs the other evaluations missed; all are fixed.
 
 **Rejected:**
-- **Exact frames.** These split issues whose throwing method varies inside one class (`EntryDao_Impl.update/insert`, `ImageLoader.readAll/decode`).
-- **Two caller levels (K=2).** It scores equally on the sample, but it splits one bug reached from two callers; synthetic F1 falls to 0.944.
-- **Ignoring `crashed`.** That merges labelled 17/35: one is a crash and the other a handled error with a different fix.
+- **Two caller levels (K=2).** One bug reached from two callers splits; synthetic F1 falls to 0.944.
+- **Ignoring `crashed`.** That merges a crash with a handled error that needs a different fix.
 
-**Known limitation.** Two bugs thrown from the same non-delegating helper, with the same exception, message and fatality, differing only in the caller, are merged (the synthetic `hard_pair`). This is the price of not splitting multi-caller bugs, which are more common.
+**Limitation.** Two bugs in one non-delegating helper, with the same exception and message, differing only by caller, are merged. This is the price of not splitting multi-caller bugs, which are more common.
 
 ## 2. Importance
 
-**Chosen.** Issues are ranked by **distinct users affected in the latest file × severity**, where a crash counts 1.0 and a caught error 0.5. Ties are broken by reports in the latest file, then all-time users. `quiet` issues go last, since they hurt nobody this week. Reports without a user ID count toward reports but not users. The `show` command prints the score and how it was computed.
+**Chosen.** Issues are ranked by **distinct users in the latest file × severity**, where a crash counts 1.0 and a caught error 0.5. Ties are broken by reports in the latest file, then all-time users, then ID. `quiet` issues go last. Reports without a user ID count as reports but not as people. `show` prints the arithmetic.
 
-**Evidence (week 4):**
-
-| Measure | What it does | Verdict |
+| Measure (week 4) | Effect | Verdict |
 |---|---|---|
-| reports this week | `MoodWidgetRenderer` ranks **#2** with 886 reports from **2 users** (a crash loop; the median issue has ≈1.03 reports per user) | rejected |
-| users, all time | `Socket closed` ranks #4 on 877 historical users, with 134 this week | rejected: measures the past |
-| **users this week × severity** | the crash loop drops to #35; the biggest current crashes lead | **chosen** |
+| reports this week | `MoodWidgetRenderer` ranks **#2** on 886 reports from **2 users** (a crash loop; the median is ≈1.03 reports per user) | rejected |
+| users, all time | `Socket closed` ranks #4 on 877 past users, with 134 this week | rejected |
+| **users this week × severity** | the crash loop drops to #35; the widest current crashes lead | **chosen** |
 
-The 0.5 weight for caught errors is a judgement, not fitted to data. A crash ends the session, while a handled error usually degrades a feature.
+The 0.5 weight is a judgement, not fitted to data.
 
 ## 3. Identity across releases
 
 **Chosen.**
-- An issue gets a sequential ID (`ISS-0001`) when it is created and keeps every signature it has ever matched. Old releases therefore keep matching exactly.
-- Nothing is renamed, reused or merged retroactively.
-- Status is computed from the set of files that contained the issue: `new`, `ongoing`, `back` or `quiet`.
+- An issue gets a sequential ID (`ISS-0001`) and keeps every signature it has ever matched, so old releases keep matching exactly.
+- Nothing is merged or renumbered retroactively.
+- Status comes from the files that contained the issue.
+- Package moves, lambda renumbering, extract-method changes and new wrappers need no rule: they don't change the signature.
 
-When a file brings a signature not seen before, a small set of **explicit rules** is tried. Each rule requires the same `crashed` flag, and a rule matches only when its winner beats the runner-up by a margin.
-- **Renamed throw site**: same type and template, a similar class/method name (IDF-weighted token overlap ≥ 0.2), and the same direct caller class.
-  - Example: `DraftStore.autosave` → `DraftRepository.persistDraft`.
-- **Same app call path**: both thrown from app code, with an identical normalised app path of ≥ 2 frames, but a different type or message.
-  - Example: `NullPointerException` → `IllegalArgumentException: Required value was null` in `SyncWorker.mergeRemote`.
-  - Library-thrown changes (`SocketTimeout` vs `UnknownHost`) are not merged.
-- **Variant message**: same location, and templates of equal length differing in ≤ ¼ of their words.
+A new signature is then tried against explicit rules. Each rule needs the same `crashed` flag, and the winner must beat the runner-up by a margin.
+- **Renamed throw site**: same type and template, similar class or method names, and the same direct caller (`DraftStore.autosave` → `DraftRepository.persistDraft`). It is *refused* when both signatures already have reports from one release: a build cannot contain the old and new name of the same class. This stops `ProfileLoader` and `ProfileSaver` from merging.
+- **Same app call path**: thrown by app code on an identical path of ≥ 2 frames, with a new type or message (NPE → `IllegalArgumentException: Required value was null`). Library-thrown changes (`SocketTimeout` vs `UnknownHost`) stay apart.
+- **Variant message**: same location, and templates differing in ≤ ¼ of their words.
 - **Delegation changed**: a rename made the top frame start or stop looking like an accessor.
 
-Candidate issues come from an inverted index (app class → issues), so matching does not scan every issue.
-
 **Rejected:**
-- **A global similarity threshold.** One number cannot tell a rename from two bugs in one class.
-- **Retroactive merging.** It would make IDs that a developer has already seen disappear.
+- **A global similarity threshold.** One number cannot tell a rename from two bugs that share a name token.
+- **Retroactive merges.** They would make IDs that people have already seen disappear.
 
 **Evidence:**
-- Package moves, extract-method changes and lambda renumbering need no rule at all: the signature uses the simple class name and drops synthetic suffixes.
-- On the real weeks, the two changes described above are matched, and the 3 genuinely new features become new issues. The result is 40 issues, each inspected.
-- The assignment's A/B table, ThemeManager (`new, quiet, back, ongoing`) and ExifReader are pinned by tests.
-- On held-out synthetic apps, identity is kept for 120/123 release changes (renamed class 13/14, renamed method 37/38, type change 2/3, all others complete).
+- The real weeks give 40 issues, all inspected, with both code changes linked.
+- The A/B table, ThemeManager (`new, quiet, back, ongoing`) and restart equivalence are pinned by tests.
+- Held-out synthetic apps keep identity for 120/123 release changes.
+- **Limitation:** if the class, the method *and* the caller are all renamed in one release, nothing is left to link them, so a new issue opens.
 
 ## 4. Scale (×1000)
 
-Measured with `tools/bench.py` (a real week repeated with new IDs, Windows laptop, Python 3.14):
+`tools/bench.py` repeats a real week with new IDs (Windows laptop, Python 3.14):
 
 | | reports/s | memory |
 |---|---|---|
-| first version: a file's reports held until grouping | 4,900 | **9.7 KB per report** → ~53 GB at 1000× (5.5M reports, 11 GB file): **this broke first** |
-| now: stream; keep one slotted 6-field ref per report and one example trace per signature; cache frame parsing | **11,700** | peak 93 MB flat to 40×; **≈380 B per report kept** → ~2 GB at 1000× |
+| first version (a file's reports held until grouping) | 4,900 | **9.7 KB/report** → ~53 GB at 1000× (5.5M reports): **this broke first** |
+| now: stream, keep a slotted 6-field ref per report and one example per signature, cache frame parsing | **11,700** | peak 93 MB; **≈380 B/report kept** → ~2 GB at 1000× |
 
-The number of issues is not a problem: 34 → 1,360 synthetic issues keeps about 15.8k reports/s.
+**Many issues.** 2,042 distinct synthetic issues run at 9,400 reports/s. The second limit found was the matcher. 4,000 issues thrown from one shared class took **41 s** for a file, because every new signature was scored against the whole class. Candidate blocking now uses keys built from exactly what each rule requires to be equal. The results are identical, and that case takes **0.4 s** and grows linearly.
 
 **What breaks next at 1000×:**
-1. **RAM**, from the in-memory seen-ID set and report refs (~2 GB). The fix is to keep these only in SQLite, where they already exist with a unique index, and query them.
-2. **Time**: about 8 minutes per file on one core. Parsing blocks is independent, so it could be split across processes, with grouping merged afterwards.
+1. **RAM** (~2 GB of seen IDs and report refs). These could live only in SQLite, which already stores them with a unique index.
+2. **Time**: about 8 minutes per file on one core. Block parsing is independent and could use several processes.
 
-Persistence costs 3 MB for the four real weeks and restores in 0.07 s. One transaction per file means a crash loses at most that file.
+State is 3 MB for the four real weeks and restores in 0.07 s. One transaction per file, committed only after the whole file is read, so an interrupted import changes nothing.

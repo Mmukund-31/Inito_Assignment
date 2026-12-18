@@ -307,3 +307,122 @@ bigger than any supplied week, so results on the given data are identical. A tes
 * `run.py` (no install) and `tools/get_data.py` (ZIP → `data/`, standard library only) keep the
   reviewer's setup to: install Python, clone, extract data, run. Every command in README and
   docs/RECORDING.md was run as written.
+
+## Phase 11: Review fixes and adversarial evaluation
+
+Prompted by an external review. Every number below comes from a script in `tools/` or a test.
+
+### Parser
+* **Unqualified exception names without a blank separator.** A trace line `IllegalStateException: Invalid state`
+  directly after the fields was read as a `key: value` field, so the report was rejected ("trace has no
+  exception line"). With the blank line it already worked. Fix: known fields (`time, release, device,
+  crashed, user`) are always fields; any other line starts the trace if it parses as an exception header
+  and either its type is dotted, it is named like an exception (`…Exception/Error/Throwable/Failure`), or
+  the next line is an `at` frame. Unknown fields (`os: Android 14`) stay fields. Tested for IOException,
+  IllegalStateException, custom types with and without the usual suffix, and qualified names, each with
+  and without the blank line. Real-week counts are unchanged.
+* **Time-zone offsets** were only checked as a total (`+12:99` = 13h39m was accepted). Hours (≤ 14) and
+  minutes (≤ 59) are now checked separately, and nothing beyond ±14:00 is allowed.
+
+### Adversarial grouping scenarios (`python tools/adversarial.py`, pinned by `tests/test_adversarial.py`)
+
+Hand-built scenarios with known truth, processed week by week through a Session. *False merges*: per
+predicted issue, distinct true issues in it − 1. *False splits*: per true issue, predicted issues it
+spans − 1. The first run found **6 wrong of 16**: 5 false merges and 2 false splits. The causes and fixes:
+
+| Finding | Cause | Fix |
+|---|---|---|
+| rename with an unchanged caller was split | short hex IDs (`Draft 9d1c`) gave the template `Draft <n>d<n>c`, so templates differed | any word mixing letters and digits is a value (`<n>`); decimals with units (`30.5s`) too |
+| `ProfileLoader.load` and `ProfileSaver.save` (same caller) were merged by the rename rule | name similarity ("Profile") is not proof of a rename | **R1 is refused when both signatures have reports from a common release**: one build cannot contain a class under both its old and new name. R4 is exempt, because its class is unchanged. |
+| a new class equally similar to two issues was merged | it followed from the previous merge | fixed by the same rule; the margin now keeps it separate |
+
+The final table (20 scenarios, including the 4 package-root scenarios below):
+
+| Scenario | Expected grouping | true | predicted | false merges | false splits | result |
+|---|---|---|---|---|---|---|
+| same helper, different messages | 2 issues | 2 | 2 | 0 | 0 | correct |
+| same helper, same message, different callers | 2 issues | 2 | 1 | 1 | 0 | known limitation |
+| accessor helper, different callers | 2 issues | 2 | 2 | 0 | 0 | correct |
+| similar class names, different code (same week / next week) | 2 issues | 2 | 2 | 0 | 0 | correct (both) |
+| rename, caller unchanged | 1 issue | 1 | 1 | 0 | 0 | correct |
+| rename, caller also renamed | 1 issue | 1 | 2 | 0 | 1 | known limitation |
+| type + message change, same app path / different path | 1 / 2 issues | – | – | 0 | 0 | correct (both) |
+| library exception vs app exception, same app frame | 2 issues | 2 | 2 | 0 | 0 | correct |
+| library exception type change, same app frame | 2 issues | 2 | 2 | 0 | 0 | correct |
+| two equally plausible candidates | 3 issues | 3 | 3 | 0 | 0 | correct |
+| same crash newly wrapped | 1 issue | 1 | 1 | 0 | 0 | correct |
+| new build: line numbers, lambdas, package move | 1 issue | 1 | 1 | 0 | 0 | correct |
+| variable values in message (enum, id, path) | 2 issues | 2 | 2 | 0 | 0 | correct |
+| same throw site, crash vs caught | 2 issues | 2 | 2 | 0 | 0 | correct |
+| module under its own package root (40% / 10% of reports) | 2 issues inside it | 7 | 7 | 0 | 0 | correct (both) |
+| unlisted library throws for two features (40% / 10%) | 2 issues | 7 | 7 | 0 | 0 | correct (both) |
+| **total** | | | | **1** | **1** | **18/20** |
+
+The two limitations are deliberate trade-offs (DESIGN.md §1 and §3). Labelled F1 (1.000), real weeks
+(40 issues) and synthetic scores (seeds 1–8: 0.975; held-out 101–112: 0.998, identity 120/123) are
+unchanged after every fix.
+
+### App package detection
+
+The concern was a module under a *different* package root, or an unlisted library that dominates the
+traces. The relative-coverage threshold alone cannot handle both (`tools/adversarial.py`, last 4
+scenarios, false merges at each threshold):
+
+| threshold | module 40% | module 10% | unlisted lib 40% | unlisted lib 10% |
+|---|---|---|---|---|
+| 0.25 (before) | 0 | 1 | 1 | 0 |
+| 0.05 | 0 | 0 | 1 | 1 |
+| **0.05 + root-crossing rule** | **0** | **0** | **0** | **0** |
+| 0.25 + root-crossing rule | 0 | 1 | 0 | 0 |
+
+**Root-crossing rule.** When the top app unit and its caller come from different learned roots
+(`io.notekit…Uploader` called by `com.acme…SyncWorker`), the caller joins the location, as with an
+accessor. The code behind a package boundary is shared, so the caller says which use failed. This makes
+counting an unlisted library as app code harmless, so the threshold could drop to 0.05 and small modules
+are found. Cost: one bug inside a separate-root module reached from two callers is split (the cheaper
+error). No change on single-root apps, which covers the supplied data and every synthetic app.
+
+Also fixed:
+* Capitalised packages (`com.Acme.App`) produced the prefix `com.`, which claimed `com.android.*`
+  frames. Now two segments are taken whenever a class and method follow.
+* Platform frames are never app code, and library frames only when the app itself lives in that
+  namespace.
+
+Tests: `tests/test_appframes.py`.
+
+### Persistence
+* **Interrupted import** (Ctrl-C or a read error mid-file) left the IDs read so far marked as seen, so
+  reloading the file reported them as duplicates. IDs are now collected apart and committed only after
+  the whole file was read.
+* **A failed save** rolled the database back but left memory ahead of it. Memory is now rebuilt from
+  the database.
+* **A corrupted state file** stopped even `--fresh`: on Windows, the failed connection kept the file
+  locked. It is now closed on failure, and `--fresh` replaces the file.
+
+### Scale: many issues and the matcher's worst case (`python tools/bench.py --issues … / --hot-class …`)
+
+| benchmark | before | after |
+|---|---|---|
+| synthetic app, 10,000 issue specs → 2,042 issues, 200k reports, 2 weeks | 8,300 reports/s | 9,400 reports/s |
+| **4,000 issues thrown from one shared class** (week 1 / week 2) | 14.5 s / **40.8 s** (quadratic) | 0.52 s / 0.38 s (linear) |
+
+Blocking used to be by app class, so every new signature was scored against every issue in its throw-site
+class. Now each rule contributes a key made of what it requires to be equal:
+* R1/R4: type + template;
+* R2: the app path;
+* R3: type + location + template word count.
+
+These are exact necessary conditions, so results are identical; only comparisons that could never match
+are skipped. A test pins it: 1,000 issues in one class give 1 candidate.
+
+### CI
+`.github/workflows/tests.yml` runs the suite on Ubuntu, Windows and macOS × Python 3.10, 3.12 and 3.14,
+fetching the sample data from the assignment repository so the data-dependent tests run too.
+
+### Why not conventional stack hashing (`python tools/evaluate.py data/labelled-sample.txt`)
+A new baseline hashes the exception types plus every frame's `class.method`, with no line numbers and no
+messages. It scores 85 groups for 37 issues, P 1.000, R 0.692, **F1 0.818**, against 0.282 for raw text
+and 1.000 for crashcat. 15 of the 37 issues are split. In 47 of the 48 split pairs the stacks differ in
+depth: the same throw site is reached through different callers or entry points. Across releases, every
+synthetic change type (rename, package move, lambda renumbering, extract-method, new wrapper) changes
+the frame list, and therefore the hash, by construction.

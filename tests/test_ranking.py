@@ -59,3 +59,41 @@ def test_reports_without_users_do_not_count_as_people(tmp_file):
 def test_ties_broken_by_current_reports(tmp_file):
     _, order = load(tmp_file, reports("Few", users=3) + reports("Many", users=3, per_user=4))
     assert order == ["Many", "Few"]
+
+
+# ---------------------------------------------------------------- ties and edge cases
+def test_full_tie_falls_back_to_all_time_users_then_issue_id(tmp_file):
+    # Week 2: A and B both have 2 users / 2 reports now; B had more users in week 1.
+    _, order = load(tmp_file, reports("Alpha", users=1) + reports("Beta", users=5),
+                    reports("Alpha", users=2, prefix="A2") + reports("Beta", users=2, prefix="B2"))
+    assert order == ["Beta", "Alpha"]
+    # Identical in every measure: the older issue (lower ID) first, so the order is stable.
+    _, order = load(tmp_file, reports("First", users=2) + reports("Second", users=2))
+    assert order == ["First", "Second"]
+
+
+def test_crash_and_caught_with_equal_weighted_score_use_report_count(tmp_file):
+    """1 crash user (1.0) == 2 caught users (2 x 0.5): the tie-break is reports in the latest file."""
+    _, order = load(tmp_file, reports("Crash", users=1, per_user=5) + reports("Caught", users=2, crashed="no"))
+    assert order == ["Crash", "Caught"]
+    _, order = load(tmp_file, reports("Crash", users=1) + reports("Caught", users=2, per_user=3, crashed="no"))
+    assert order == ["Caught", "Crash"]
+
+
+def test_one_caught_user_outranks_no_known_users(tmp_file):
+    anonymous = [report(f"a{k}", user=None, trace=trace("Anon")) for k in range(50)]
+    _, order = load(tmp_file, anonymous + reports("Caught", users=1, crashed="no"))
+    assert order == ["Caught", "Anon"]
+
+
+def test_issue_mixing_anonymous_and_known_users_counts_only_known(tmp_file):
+    mixed = [report(f"m{k}", user=None, trace=trace("Mixed")) for k in range(10)] + reports("Mixed", users=3)
+    s, order = load(tmp_file, mixed + reports("Plain", users=4))
+    assert order == ["Plain", "Mixed"]
+    mixed_issue = next(i for i in s.tracker.issues.values() if "Mixed" in i.title)
+    assert (mixed_issue.current_users(s.current), mixed_issue.current_reports(s.current)) == (3, 13)
+
+
+def test_quiet_issue_never_outranks_an_active_one(tmp_file):
+    _, order = load(tmp_file, reports("Huge", users=500), [report("x1", user=None, trace=trace("Tiny"), crashed="no")])
+    assert order == ["Tiny", "Huge"]

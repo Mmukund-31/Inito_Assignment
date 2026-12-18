@@ -190,3 +190,57 @@ def test_report_cut_off_mid_frame_is_invalid():
 def test_frames_without_locations_are_not_mistaken_for_truncation():
     pb = only(report(trace="java.lang.IllegalStateException: x\n\tat com.acme.A.b\n\tat com.acme.C.d"))
     assert pb.is_valid
+
+
+# ---------------------------------------------------------------- unqualified exception names
+HEAD = "=== report r1 ===\ntime: 2026-12-01T10:00:00Z\nrelease: 4.2.0\ndevice: Pixel 8\ncrashed: yes\n"
+FRAME = "    at com.example.SyncWorker.run(SyncWorker.kt:45)\n"
+
+
+@pytest.mark.parametrize("separator", ["\n", ""], ids=["blank-line", "no-blank-line"])
+@pytest.mark.parametrize("header,exc_type,message", [
+    ("IOException: disk full", "IOException", "disk full"),
+    ("IllegalStateException: Invalid state", "IllegalStateException", "Invalid state"),
+    ("IllegalStateException", "IllegalStateException", ""),
+    ("CheckoutFailure: card declined", "CheckoutFailure", "card declined"),      # custom, unusual suffix
+    ("PaymentDeclined: insufficient funds", "PaymentDeclined", "insufficient funds"),  # custom, no suffix
+    ("java.lang.IllegalStateException: Invalid state", "java.lang.IllegalStateException", "Invalid state"),
+    ("com.shop.CartError", "com.shop.CartError", ""),
+], ids=["IOException", "IllegalStateException", "no-message", "custom-Failure", "custom-plain",
+        "qualified", "qualified-no-message"])
+def test_exception_header_recognised_with_or_without_package(separator, header, exc_type, message):
+    r = only(HEAD + separator + header + "\n" + FRAME).report
+    assert r is not None
+    assert (r.trace.root.type, r.trace.root.message) == (exc_type, message)
+    assert r.release == "4.2.0" and r.crashed
+
+
+def test_unknown_field_is_not_taken_for_an_exception():
+    r = only(HEAD.replace("crashed: yes\n", "crashed: yes\nos: Android 14\nBuild: 1234\n")
+             + "\nIOException: disk full\n" + FRAME).report
+    assert r is not None and r.trace.root.type == "IOException"
+
+
+def test_known_field_followed_by_trace_stays_a_field():
+    """`user: u_1` right before the trace must still be read as the user."""
+    r = only(HEAD + "user: u_1\nIOException: disk full\n" + FRAME).report
+    assert r.user == "u_1" and r.trace.root.type == "IOException"
+
+
+# ---------------------------------------------------------------- time zone offsets
+@pytest.mark.parametrize("value,expected_utc", [
+    ("2026-12-01T10:00:00+05:30", datetime(2026, 12, 1, 4, 30, tzinfo=timezone.utc)),
+    ("2026-12-01T10:00:00-04:00", datetime(2026, 12, 1, 14, 0, tzinfo=timezone.utc)),
+    ("2026-12-01T10:00:00+14:00", datetime(2026, 11, 30, 20, 0, tzinfo=timezone.utc)),
+    ("2026-12-01T10:00:00-12:00", datetime(2026, 12, 1, 22, 0, tzinfo=timezone.utc)),
+    ("2026-12-01T10:00:00+0530", datetime(2026, 12, 1, 4, 30, tzinfo=timezone.utc)),
+])
+def test_valid_offsets(value, expected_utc):
+    assert parse_time(value) == expected_utc
+
+
+@pytest.mark.parametrize("value", ["2026-12-01T10:00:00+12:99", "2026-12-01T10:00:00+13:60",
+                                   "2026-12-01T10:00:00+14:30", "2026-12-01T10:00:00-15:00",
+                                   "2026-12-01T10:00:00+99:00"])
+def test_invalid_offsets(value):
+    assert parse_time(value) is None

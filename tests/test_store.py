@@ -157,3 +157,85 @@ def test_real_weeks_restart_equivalence(tmp_path):
     store = Store(db)
     assert snapshot(Session(store=store)) == snapshot(straight)
     store.close()
+
+
+# ---------------------------------------------------------------- interruptions and damaged state
+def test_interrupted_import_leaves_state_unchanged_and_file_can_be_reloaded(tmp_file, tmp_path, monkeypatch):
+    """Ctrl-C (or a read error) half-way through a file must not leave report IDs marked as seen."""
+    import crashcat.session as session_mod
+    w1, w2, _ = weeks(tmp_file)
+    db = str(tmp_path / "s.db")
+    s = Session(store=Store(db))
+    s.load(w1)
+    before = snapshot(s)
+
+    real_classify = session_mod.classify
+
+    def interrupted(blocks, is_seen, mark_seen):
+        for n, item in enumerate(real_classify(blocks, is_seen, mark_seen)):
+            if n == 1:
+                raise KeyboardInterrupt
+            yield item
+    monkeypatch.setattr(session_mod, "classify", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        s.load(w2)
+    assert snapshot(s) == before
+    monkeypatch.setattr(session_mod, "classify", real_classify)
+    summary = s.load(w2)
+    assert summary.duplicates == 0 and summary.added == 2
+    s.store.close()
+
+
+def test_failed_save_rolls_back_memory_and_database(tmp_file, tmp_path, monkeypatch):
+    import sqlite3
+    import crashcat.store as store_mod
+    w1, w2, _ = weeks(tmp_file)
+    db = str(tmp_path / "s.db")
+    s = Session(store=Store(db))
+    s.load(w1)
+    before = snapshot(s)
+
+    def broken(*_args, **_kw):
+        raise sqlite3.OperationalError("disk I/O error")
+    monkeypatch.setattr(store_mod, "features_to_json", broken)     # fails inside the transaction
+    with pytest.raises(sqlite3.OperationalError):
+        s.load(w2)
+    assert snapshot(s) == before                                   # memory matches the database again
+    s.store.close()
+    monkeypatch.undo()
+    fresh = Session(store=Store(db))
+    assert snapshot(fresh) == before
+    assert fresh.load(w2).added == 2                               # and the file loads normally afterwards
+    fresh.store.close()
+
+
+def test_corrupted_state_file(tmp_path, tmp_file, capsys):
+    from crashcat.cli import main
+    import sqlite3
+    db = tmp_path / "state.db"
+    db.write_bytes(b"this is not a database " * 100)
+    with pytest.raises(sqlite3.DatabaseError):
+        Store(str(db))
+    assert main(["--db", str(db), "files"]) == 2
+    assert "--fresh" in capsys.readouterr().err
+    w1 = weeks(tmp_file)[0]
+    assert main(["--db", str(db), "--fresh", "--no-color", "load", w1]) == 0      # --fresh replaces it
+    assert "Replaced unreadable state file" in capsys.readouterr().err
+    s = Session(store=Store(str(db)))
+    assert s.current == 0
+    s.store.close()
+
+
+def test_reset_survives_restart_and_ids_restart(tmp_file, tmp_path):
+    w1, w2, w3 = weeks(tmp_file)
+    db = str(tmp_path / "s.db")
+    a = Session(store=Store(db))
+    a.load(w1)
+    a.load(w2)
+    a.reset()
+    a.store.close()
+    b = Session(store=Store(db))
+    assert b.files == [] and not b.tracker.issues and not b.seen_ids and b.app_prefixes is None
+    b.load(w2)                       # loading w2 again is allowed after reset (not a re-import)
+    assert list(b.tracker.issues)[0] == "ISS-0001"
+    b.store.close()

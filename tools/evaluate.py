@@ -31,6 +31,13 @@ def full_trace_hash(reports: list[Report]) -> list[str]:
     return [hashlib.sha1(" ".join(r.trace_text.split()).encode()).hexdigest() for r in reports]
 
 
+def stack_hash(reports: list[Report]) -> list[str]:
+    """Conventional stack hashing: exception types plus every frame's class.method, with line numbers
+    and messages removed (the usual first fix for raw-text hashing)."""
+    return [hashlib.sha1("|".join(f"{l.type}:" + ",".join(f.symbol for f in l.frames)
+                                  for l in r.trace.chain).encode()).hexdigest() for r in reports]
+
+
 def top_frame(reports: list[Report]) -> list[str]:
     """Top-most frame of the outermost exception, without line number."""
     return [r.trace.chain[0].frames[0].symbol if r.trace.chain[0].frames else r.trace.chain[0].type
@@ -50,6 +57,7 @@ def type_and_digitless_message(reports: list[Report]) -> list[str]:
 def strategies() -> dict[str, Strategy]:
     s: dict[str, Strategy] = {
         "baseline: full-trace hash": full_trace_hash,
+        "baseline: stack hash (no line no.)": stack_hash,
         "baseline: top frame": top_frame,
         "baseline: type + message": type_and_message,
         "baseline: type + digitless msg": type_and_digitless_message,
